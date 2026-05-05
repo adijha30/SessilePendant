@@ -41,6 +41,113 @@ def bond_number_from_radius_px(radius_px, px_to_m, gamma=0.072, rho=1000.0, g=9.
     return Bo, lc, R_m
 
 
+def disc_volume_above_baseline(contour_pts, m_base, c_base, px_to_m,
+                               dh_px=1.0):
+    """Disc-integrate the contour as a body of revolution about the
+    perpendicular axis through the apex, with discs sliced PARALLEL TO
+    THE BASELINE.
+
+    Algorithm
+    ---------
+    For a baseline ``y = m·x + c`` we work in a rotated coordinate frame
+    (h, t):
+        h  =  perpendicular height above baseline
+              = (m·x + c − y) / sqrt(m² + 1)        (positive ⇒ above)
+        t  =  signed coordinate along baseline
+              = (x + m·y) / sqrt(m² + 1)
+
+    Bin the (h, t) cloud by ``h`` into slabs of thickness ``dh_px``;
+    inside each slab the local diameter is the chord ``t_max − t_min``.
+    Bins that happen to fall between contour points are filled by
+    linear interpolation against bin index, with the apex anchored to
+    chord = 0. Standard left-Riemann disc sum, correctly aligned even
+    when the substrate is tilted, and robust to sub-pixel slab
+    placement on rotated baselines.
+
+    Returns
+    -------
+    Volume in microlitres, or None if the input is degenerate.
+    """
+    if px_to_m is None:
+        return None
+    pts = np.asarray(contour_pts, dtype=float)
+    if pts.ndim != 2 or pts.shape[0] < 5:
+        return None
+
+    norm = float(np.sqrt(m_base * m_base + 1.0))
+    h = (m_base * pts[:, 0] + c_base - pts[:, 1]) / norm
+    t = (pts[:, 0] + m_base * pts[:, 1]) / norm
+
+    above = h >= 0.0
+    h = h[above]; t = t[above]
+    if h.size < 5:
+        return None
+
+    h_max = float(h.max())
+    if h_max < dh_px:
+        return None
+
+    n_bins = max(2, int(np.ceil(h_max / dh_px)))
+    edges = np.linspace(0.0, h_max, n_bins + 1)
+    bin_idx = np.clip(np.digitize(h, edges) - 1, 0, n_bins - 1)
+
+    chord_per_bin = np.full(n_bins, np.nan)
+    for i in range(n_bins):
+        sel = bin_idx == i
+        if int(sel.sum()) >= 2:
+            chord_per_bin[i] = float(t[sel].max() - t[sel].min())
+
+    # Anchor the top bin to 0 (chord must vanish at the apex), then linearly
+    # fill any remaining empty bins from their nearest valid neighbours.
+    if np.isnan(chord_per_bin[-1]):
+        chord_per_bin[-1] = 0.0
+    valid = ~np.isnan(chord_per_bin)
+    if int(valid.sum()) < 2:
+        return None
+    idxs = np.arange(n_bins)
+    chord_per_bin[~valid] = np.interp(idxs[~valid], idxs[valid], chord_per_bin[valid])
+    chord_per_bin = np.maximum(chord_per_bin, 0.0)
+
+    r = 0.5 * chord_per_bin
+    dh = float(edges[1] - edges[0])
+    vol_px3 = float(np.sum(np.pi * r * r) * dh)
+    return vol_px3 * (px_to_m ** 3) * 1e9
+
+
+def circle_cap_volume_above_baseline(cx, cy, radius_px, m_base, c_base, px_to_m):
+    """Volume of the spherical cap of the fitted circle that lies above
+    the baseline.
+
+    Geometry
+    --------
+    Treat the fitted circle as the great-circle of a sphere of radius R
+    in the rotated baseline-aligned frame. Let ``d`` be the signed
+    perpendicular distance from the sphere's centre to the baseline,
+    measured positive on the apex side. Then the cap height (along the
+    perpendicular, baseline → top-of-sphere) is
+
+        h_cap  =  clip(R + d, 0, 2R)
+
+    and the cap volume is the standard spherical-cap formula
+
+        V  =  (π · h² / 3) · (3R − h).
+
+    Returns volume in µL, or None if inputs are missing.
+    """
+    if px_to_m is None or radius_px is None or radius_px <= 0:
+        return None
+
+    norm = float(np.sqrt(m_base * m_base + 1.0))
+    d_signed_px = (m_base * cx + c_base - cy) / norm   # +ve on apex side
+
+    h_cap_px = float(np.clip(radius_px + d_signed_px, 0.0, 2.0 * radius_px))
+
+    R_m = float(radius_px) * float(px_to_m)
+    h_m = h_cap_px * float(px_to_m)
+    V_m3 = (np.pi * h_m * h_m / 3.0) * (3.0 * R_m - h_m)
+    return V_m3 * 1e9   # m³ → µL
+
+
 def compute_rms_residual(contour_pts, center, radius, y_min=None, y_max=None):
     pts = np.asarray(contour_pts, dtype=float)
     if y_min is not None:
@@ -255,19 +362,14 @@ def analyze_sessile_drop(image_input,
     y_max_eval = max(contact_left[1], contact_right[1])
     rms_px, n_pts = compute_rms_residual(all_pts, (cx, cy), radius, y_min=y_min_eval, y_max=y_max_eval)
 
-    vol_ul = None
+    vol_contour_uL = None
+    vol_cap_uL     = None
     if px_to_m is not None:
         Bo, lc, R_m = bond_number_from_radius_px(radius, px_to_m, gamma=gamma, rho=rho, g=g)
         suitability_msg = "Fail (Gravity)" if Bo >= bo_fail_threshold else "Warn (Gravity)" if Bo >= bo_warn_threshold else "OK"
 
-        vol_px3 = 0.0
-        ys = np.unique(all_pts[:, 1])
-        for y_row in ys:
-            row_pts = all_pts[all_pts[:, 1] == y_row][:, 0]
-            if len(row_pts) >= 2:
-                r = (np.max(row_pts) - np.min(row_pts)) / 2.0
-                vol_px3 += np.pi * (r ** 2)
-        vol_ul = vol_px3 * (px_to_m ** 3) * 1e9
+        vol_contour_uL = disc_volume_above_baseline(all_pts, m_base, c_base, px_to_m)
+        vol_cap_uL     = circle_cap_volume_above_baseline(cx, cy, radius, m_base, c_base, px_to_m)
     else:
         Bo, lc, R_m, suitability_msg = None, None, None, "Unknown (no scale)"
 
@@ -309,6 +411,10 @@ def analyze_sessile_drop(image_input,
         bond_number=Bo,
         capillary_length_m=lc,
         radius_m=R_m,
-        volume_uL=vol_ul,
+        volume_contour_uL=vol_contour_uL,
+        volume_cap_uL=vol_cap_uL,
+        # Back-compat alias: most callers asked for `volume_uL`. We point it
+        # at the contour-based result (the more physically faithful one).
+        volume_uL=vol_contour_uL,
         suitability=suitability_msg,
     )

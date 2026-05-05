@@ -19,7 +19,8 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
                              QGraphicsScene, QGraphicsPixmapItem,
                              QGraphicsRectItem, QGraphicsLineItem,
                              QGraphicsEllipseItem, QGraphicsPathItem,
-                             QInputDialog, QFrame, QScrollArea, QListWidget)
+                             QInputDialog, QFrame, QScrollArea, QListWidget,
+                             QProgressDialog)
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, QRectF
 from PyQt6.QtGui import (QImage, QPixmap, QPainter, QWheelEvent, QMouseEvent,
                          QPen, QBrush, QColor, QPainterPath,
@@ -84,9 +85,10 @@ class AnalysisWorker(QThread):
                 if self.frame_queue:
                     frame_idx, timestamp, frame = self.frame_queue.pop(0)
 
-                    raw_filename = f"raw_{frame_idx:06d}.png"
-                    raw_path = os.path.join(self.extract_dir, raw_filename)
-                    cv2.imwrite(raw_path, frame)
+                    if self.extract_dir is not None:
+                        raw_filename = f"raw_{frame_idx:06d}.png"
+                        raw_path = os.path.join(self.extract_dir, raw_filename)
+                        cv2.imwrite(raw_path, frame)
 
                     edges_df = extract_pendant_edges(frame)
                     drawn_img = frame.copy()
@@ -341,6 +343,7 @@ class PendantWindow(QWidget):
 
         self.thumbnail_strip = CapturedThumbnailStrip()
         self.thumbnail_strip.thumbnail_clicked.connect(self.load_captured_image)
+        self.thumbnail_strip.batch_compute_clicked.connect(self.batch_compute_captured)
         self.thumbnail_strip.hide()
         left_layout.addWidget(self.thumbnail_strip)
 
@@ -1310,6 +1313,78 @@ class PendantWindow(QWidget):
         self.box_base.setEnabled(True)
         self.log_message("✓ Batch processing fully complete. Click graph to review.")
         QMessageBox.information(self, "Done", "Video batch processing complete.\nResults & images saved to project folder.")
+
+    # ------------------------------------------------------------------
+    # Batch processing of spacebar captures
+    # ------------------------------------------------------------------
+    def batch_compute_captured(self):
+        """Run the standard pendant analysis on every captured frame and
+        write a CSV in the run_<timestamp> folder."""
+        if not self.capture_session.has_frames:
+            return
+        if self.pixel_to_m is None or self.baseline_y is None:
+            QMessageBox.warning(
+                self, "Setup incomplete",
+                "Set calibration (Step 1) and baseline (Step 2) before "
+                "running batch analysis.")
+            return
+        if self.worker is not None and self.worker.running:
+            QMessageBox.information(
+                self, "Busy", "A time-series run is already in progress.")
+            return
+
+        run_dir = Path(self.capture_session.run_dir_str)
+        process_dir = run_dir / "batch_processed"
+        process_dir.mkdir(parents=True, exist_ok=True)
+        csv_path = run_dir / "batch_results.csv"
+
+        d_needle_m = (self.needle_mm / 1000.0) if self.needle_mm else 0.0
+
+        self.worker = AnalysisWorker(
+            None,                             # no extract_dir → don't re-save raws
+            str(process_dir), str(csv_path),
+            self.pixel_to_m, self.baseline_y,
+            self.density_inner, self.density_outer,
+            self.needle_tol_rel, self.rho_in_tol_rel, self.rho_out_tol_rel,
+            d_needle_m)
+
+        for idx, (path, _ts_str) in enumerate(self.capture_session.frames):
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            self.worker.frame_queue.append((idx, float(idx), img))
+        self.worker.video_ended = True
+
+        total = len(self.capture_session.frames)
+        progress = QProgressDialog(
+            "Analyzing captured frames…", "Cancel", 0, total, self)
+        progress.setWindowTitle("Batch analysis")
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        self.log_list.show()
+        self.log_message(f"Batch analysis → {csv_path}")
+
+        def _on_result(t, r, idx, p):
+            progress.setValue(progress.value() + 1)
+            sigma = r.get('ift_mNm', float('nan'))
+            vol = r.get('volume_uL', float('nan'))
+            self.log_message(
+                f"★ frame {idx:04d} | σ = {sigma:.2f} mN/m  V = {vol:.3f} µL")
+
+        def _on_done():
+            progress.setValue(total)
+            self.worker = None
+            QMessageBox.information(
+                self, "Batch done",
+                f"Processed {total} frame(s).\nCSV: {csv_path}\n"
+                f"Processed images: {process_dir}")
+
+        self.worker.result_ready.connect(_on_result)
+        self.worker.log_message.connect(self.log_message)
+        self.worker.finished_processing.connect(_on_done)
+        progress.canceled.connect(self.worker.stop)
+        self.worker.start()
 
 
     # =========================================================================
