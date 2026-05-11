@@ -65,6 +65,44 @@ class CaptureSession:
         self.frames = []
 
     # ------------------------------------------------------------------
+    # Folder-upload mode
+    # ------------------------------------------------------------------
+    # When the user "uploads a folder" of images, the captures session is
+    # repurposed: ``run_dir`` is set to the uploaded folder itself (so that
+    # batch-analysis CSVs land next to the source images), and ``frames`` is
+    # populated by walking the folder in sorted-by-filename order. No images
+    # are copied or rewritten — the strip references them in place.
+    _IMG_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
+
+    def load_from_folder(self, folder_path):
+        """Adopt ``folder_path`` as the current run, scanning it for images.
+
+        Returns a list of ``(path, timestamp_str)`` for every image found.
+        """
+        self.reset()
+        folder = Path(folder_path)
+        if not folder.is_dir():
+            return []
+        # Sort alphabetically — most experimental image dumps name frames
+        # like ``frame_0001.png`` or ``2026-05-04T14-32-15.jpg`` and sort
+        # naturally into the intended sequence.
+        files = sorted(
+            (p for p in folder.iterdir()
+             if p.is_file() and p.suffix.lower() in self._IMG_EXTS),
+            key=lambda p: p.name)
+        self.run_dir = folder
+        self.frames = []
+        for i, p in enumerate(files, start=1):
+            try:
+                mtime = datetime.fromtimestamp(p.stat().st_mtime).strftime(
+                    "%Y-%m-%d_%H-%M-%S")
+            except OSError:
+                mtime = ""
+            self.frames.append((str(p), mtime))
+            self.counter = i
+        return list(self.frames)
+
+    # ------------------------------------------------------------------
     @property
     def has_frames(self):
         return len(self.frames) > 0

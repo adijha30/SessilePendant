@@ -384,9 +384,15 @@ class PendantWindow(QWidget):
         box_source = QGroupBox("Source input and preparation")
         l_source = QVBoxLayout()
         h_source1 = QHBoxLayout()
-        self.btn_upload_img = QPushButton("Upload image")
-        self.btn_upload_vid = QPushButton("Upload video")
+        self.btn_upload_img    = QPushButton("Upload image")
+        self.btn_upload_folder = QPushButton("Upload folder")
+        self.btn_upload_folder.setToolTip(
+            "Pick a folder of images; they will populate the strip below in "
+            "filename order. Use 'Compute for all captured frames' to batch "
+            "process them into a CSV.")
+        self.btn_upload_vid    = QPushButton("Upload video")
         h_source1.addWidget(self.btn_upload_img)
+        h_source1.addWidget(self.btn_upload_folder)
         h_source1.addWidget(self.btn_upload_vid)
         self.btn_camera  = QPushButton("Start live camera")
         self.btn_capture = QPushButton("📸  Capture frame  (Space)")
@@ -557,6 +563,7 @@ class PendantWindow(QWidget):
         self.radio_ts.toggled.connect(self.switch_mode)
         self.btn_settings.clicked.connect(self.open_settings)
         self.btn_upload_img.clicked.connect(self.upload_picture)
+        self.btn_upload_folder.clicked.connect(self.upload_folder)
         self.btn_upload_vid.clicked.connect(self.upload_video)
         self.btn_camera.clicked.connect(self.start_camera)
         self.btn_capture.clicked.connect(self.capture_frame)
@@ -711,13 +718,17 @@ class PendantWindow(QWidget):
         self.stop_camera()
         self.clear_guide()
         if self.radio_static.isChecked():
-            self.btn_upload_img.show(); self.btn_upload_vid.hide()
+            self.btn_upload_img.show()
+            self.btn_upload_folder.show()
+            self.btn_upload_vid.hide()
             self.btn_analyze_static.show(); self.btn_analyze_time.hide()
             self.graph_widget.hide()
             self.log_list.hide()
             self.results_card.show()
         else:
-            self.btn_upload_img.hide(); self.btn_upload_vid.show()
+            self.btn_upload_img.hide()
+            self.btn_upload_folder.hide()
+            self.btn_upload_vid.show()
             self.btn_analyze_static.hide(); self.btn_analyze_time.show()
             self.graph_widget.show()
             self.log_list.show()
@@ -888,6 +899,44 @@ class PendantWindow(QWidget):
             img = cv2.imread(fp, cv2.IMREAD_COLOR)
             if img is not None:
                 self.setup_image_for_analysis(img)
+
+    def upload_folder(self):
+        """Pick a folder of images and populate the strip in filename order.
+
+        Repurposes the CaptureSession so the existing 'Compute for all
+        captured frames' batch button works exactly as it would for a
+        live capture run.
+        """
+        self.stop_camera()
+        self.is_video_file = False
+
+        folder = QFileDialog.getExistingDirectory(self, "Choose image folder")
+        if not folder:
+            return
+
+        loaded = self.capture_session.load_from_folder(folder)
+        if not loaded:
+            QMessageBox.warning(
+                self, "No images",
+                "No supported image files (.png/.jpg/.jpeg/.bmp/.tif) "
+                "were found in that folder.")
+            return
+
+        self.thumbnail_strip.clear_thumbnails()
+        for i, (path, stamp) in enumerate(loaded, start=1):
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            self.thumbnail_strip.add_thumbnail(img, path, i, stamp)
+        self.thumbnail_strip.set_header(
+            f"Folder loaded ({len(loaded)} images) — {folder} — "
+            f"click any thumbnail to load it for analysis")
+        self.thumbnail_strip.show()
+
+        first_path, _ = loaded[0]
+        img = cv2.imread(first_path)
+        if img is not None:
+            self.setup_image_for_analysis(img)
 
     def upload_video(self):
         self.stop_camera()

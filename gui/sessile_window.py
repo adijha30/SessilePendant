@@ -194,10 +194,15 @@ class SessileAnalysisWorker(QThread):
                         f"Analysis error on frame {idx}: {e}")
                     results = {}
 
+                # Pick the on-disk raw path for this frame: either the freshly
+                # saved one (time-series video / live camera) or the original
+                # source image (batch-from-captures).
                 if self.extract_dir is not None:
                     raw_path = os.path.join(
                         self.extract_dir, f"raw_{idx:06d}.png")
                     cv2.imwrite(raw_path, frame)
+                else:
+                    raw_path = src_path or ""
 
                 proc_path = os.path.join(
                     self.process_dir, f"processed_{idx:06d}.png")
@@ -224,7 +229,9 @@ class SessileAnalysisWorker(QThread):
                 f.flush()
 
                 if results:
-                    results['_qc_pass'] = qc
+                    results['_qc_pass']   = qc
+                    results['_raw_path']  = raw_path
+                    results['_proc_path'] = proc_path
                 self.result_ready.emit(ts, results or {}, idx, proc_path)
 
         self.finished_processing.emit()
@@ -569,7 +576,9 @@ class SessileWindow(QWidget):
         self.vol_contour_data  = []
         self.vol_cap_data      = []
         self.qc_flags          = []
-        self.processed_images_map = {}
+        self.processed_images_map = {}   # t → drawn-overlay PNG path
+        self.raw_images_map       = {}   # t → original raw frame path
+        self.results_map          = {}   # t → full results dict
         self.last_grab_time      = -999.0
         self.ts_start_wall_time  = 0.0
         self.live_frame_counter  = 0
@@ -651,10 +660,16 @@ class SessileWindow(QWidget):
         box_source = QGroupBox("Source input and preparation")
         l_source = QVBoxLayout()
         h_source = QHBoxLayout()
-        self.btn_upload     = QPushButton("Upload picture")
-        self.btn_upload_vid = QPushButton("Upload video")
-        self.btn_live       = QPushButton("Start live camera")
+        self.btn_upload        = QPushButton("Upload picture")
+        self.btn_upload_folder = QPushButton("Upload folder")
+        self.btn_upload_folder.setToolTip(
+            "Pick a folder of images; they will populate the strip below in "
+            "filename order. Use 'Compute for all captured frames' to batch "
+            "process them into a CSV.")
+        self.btn_upload_vid    = QPushButton("Upload video")
+        self.btn_live          = QPushButton("Start live camera")
         h_source.addWidget(self.btn_upload)
+        h_source.addWidget(self.btn_upload_folder)
         h_source.addWidget(self.btn_upload_vid)
         h_source.addWidget(self.btn_live)
         self.btn_capture = QPushButton("📸  Capture frame  (Space)")
@@ -868,6 +883,7 @@ class SessileWindow(QWidget):
         # wiring
         self.btn_settings.clicked.connect(self.open_settings)
         self.btn_upload.clicked.connect(self.upload_picture)
+        self.btn_upload_folder.clicked.connect(self.upload_folder)
         self.btn_upload_vid.clicked.connect(self.upload_video)
         self.btn_live.clicked.connect(self.start_camera)
         self.btn_capture.clicked.connect(self.capture_frame)
@@ -1431,12 +1447,57 @@ class SessileWindow(QWidget):
             "Paused on first frame. Set calibration, baseline, and ROI, "
             "then press 'Start time series'.")
 
+    def upload_folder(self):
+        """Pick a folder of images and populate the strip in filename order.
+
+        Uses :class:`CaptureSession` in folder-adoption mode so the rest of
+        the pipeline — strip thumbnails, click-to-load, and the existing
+        'Compute for all captured frames' batch button — work as if the
+        frames had come from spacebar capture.
+        """
+        self.stop_camera()
+        self.is_video_file = False
+        if self.video_capture is not None:
+            self.video_capture.release()
+            self.video_capture = None
+
+        folder = QFileDialog.getExistingDirectory(self, "Choose image folder")
+        if not folder:
+            return
+
+        loaded = self.capture_session.load_from_folder(folder)
+        if not loaded:
+            QMessageBox.warning(
+                self, "No images",
+                "No supported image files (.png/.jpg/.jpeg/.bmp/.tif) "
+                "were found in that folder.")
+            return
+
+        # Wipe and rebuild the strip in filename order
+        self.thumbnail_strip.clear_thumbnails()
+        for i, (path, stamp) in enumerate(loaded, start=1):
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            self.thumbnail_strip.add_thumbnail(img, path, i, stamp)
+        self.thumbnail_strip.set_header(
+            f"Folder loaded ({len(loaded)} images) — {folder} — "
+            f"click any thumbnail to load it for analysis")
+        self.thumbnail_strip.show()
+
+        # Pre-load the first frame into the analysis pipeline
+        first_path, _ = loaded[0]
+        img = cv2.imread(first_path)
+        if img is not None:
+            self.setup_image(img)
+
     # --- mode switching -----------------------------------------------
     def switch_mode(self):
         """Show/hide controls based on Static vs Time-series mode."""
         if self.radio_static.isChecked():
             # Static: image upload + camera, single-frame analyze
             self.btn_upload.show()
+            self.btn_upload_folder.show()
             self.btn_upload_vid.hide()
             self.btn_live.show()
             self.btn_analyze.show()
@@ -1447,6 +1508,7 @@ class SessileWindow(QWidget):
         else:
             # Time series: video upload + camera, batch analyze with plot
             self.btn_upload.hide()
+            self.btn_upload_folder.hide()
             self.btn_upload_vid.show()
             self.btn_live.show()
             self.btn_analyze.hide()
@@ -1506,6 +1568,8 @@ class SessileWindow(QWidget):
         self.vol_cap_data     = []
         self.qc_flags         = []
         self.processed_images_map = {}
+        self.raw_images_map       = {}
+        self.results_map          = {}
         self.plot_line.setData([], [])
         self.plot_pts_pass.setData([], [])
         self.plot_pts_fail.setData([], [])
@@ -1570,6 +1634,15 @@ class SessileWindow(QWidget):
     def update_graph(self, t_s, results, frame_idx, proc_path):
         """Worker callback: append point to plot and refresh."""
         self.processed_images_map[t_s] = proc_path
+        # Stash raw frame + full results dict so the user can click a
+        # point on the graph and replay the analysis (with tangents) in
+        # the main image view + results card.
+        raw_path = results.get('_raw_path', '') if results else ''
+        if raw_path:
+            self.raw_images_map[t_s] = raw_path
+        if results:
+            self.results_map[t_s] = dict(results)
+
         theta = results.get('contour_avg_angle_deg')
         # Fall back to circle method if the contour method failed
         if theta is None or not np.isfinite(theta):
@@ -1704,18 +1777,47 @@ class SessileWindow(QWidget):
         self.worker.start()
 
     def on_plot_point_clicked(self, plot, points):
-        """Click a plotted point to load the matching processed frame."""
-        if not points or not self.processed_images_map:
+        """Click a plotted point to restore that frame's full analysis
+        state: raw image, results card, and overlays that honour the
+        Contour / Fitted-circle / Both display toggle.
+        """
+        if not points or not self.time_data:
             return
         x_val = points[0].pos().x()
-        closest_t = min(self.processed_images_map.keys(),
-                        key=lambda k: abs(k - x_val))
-        path = self.processed_images_map[closest_t]
-        if os.path.exists(path):
-            img = cv2.imread(path)
+        closest_t = min(self.time_data, key=lambda k: abs(k - x_val))
+
+        # Prefer the raw frame + stored results so we can re-render
+        # tangents according to the current display_mode. Fall back to
+        # the baked processed PNG only if the raw isn't available.
+        raw_path = self.raw_images_map.get(closest_t, "")
+        results  = self.results_map.get(closest_t)
+
+        if raw_path and os.path.exists(raw_path):
+            img = cv2.imread(raw_path)
             if img is not None:
-                self.image_label.set_image(img, auto_fit=True)
-                self.log_message(f"Loaded processed frame at {closest_t:.2f}s")
+                self.current_raw_image = img
+                self.image_label.set_image(img, auto_fit=False)
+
+                if results:
+                    # Strip the worker's internal markers before handing
+                    # the dict back to the painters / results card.
+                    r_view = {k: v for k, v in results.items()
+                              if not k.startswith('_')}
+                    self.last_results = r_view
+                    self._populate_results_card(r_view)
+                    self._render_overlays_for_mode()
+                self.log_message(
+                    f"Loaded frame at t = {closest_t:.2f}s — display "
+                    f"= {self.display_mode}")
+                return
+
+        # Fall-back: just load the pre-rendered overlay PNG
+        proc_path = self.processed_images_map.get(closest_t)
+        if proc_path and os.path.exists(proc_path):
+            img = cv2.imread(proc_path)
+            if img is not None:
+                self.image_label.set_image(img, auto_fit=False)
+                self.log_message(f"Loaded processed frame at t = {closest_t:.2f}s")
 
     def on_plot_point_hovered(self, plot, points):
         if points:
